@@ -1,0 +1,242 @@
+#include <Wire.h>
+#include "MAX30105.h"
+#include "heartRate.h"
+
+//Network Conf
+const String SSID = "PROJET_STM32_BIO_test";
+const String PASS = "12345678";
+const String IP   = "192.168.4.1";
+const int    PORT = 5000;
+
+MAX30105 sensor;
+
+//Heart rate sensor Var
+const byte RATE_SIZE = 6; 
+byte rates[RATE_SIZE]; 
+byte rateSpot = 0;
+long lastBeat = 0; 
+
+float beatsPerMinute;
+int beatAvg = 0;
+byte validSamples = 0; 
+
+long sampleTimer = 0;       //Data from the Capteurs
+long transmissionTimer = 0; //For sending data 
+
+//Accumulators for sending data each 20s
+float tempAccumulator = 0.0;
+int tempReadingsCount = 0;
+
+long bpmAccumulator = 0;
+int bpmReadingsCount = 0;
+
+//Waits for a specific keyword from the WiFi module with a timeout
+bool waitFor(String keyword, int timeout) {
+  unsigned long start = millis();
+  String buff = "";
+  while (millis() - start < timeout) {
+    if (Serial1.available()) {
+      buff += (char)Serial1.read();
+      if (buff.indexOf(keyword) != -1) return true;
+    }
+  }
+  return false;
+}
+
+//Connection
+void connectWiFi() {
+  Serial.println("");
+  Serial.println("1. Starting WiFi...");
+  Serial1.println("AT+RST"); delay(2000);
+  Serial1.println("AT+CWMODE=1"); delay(500);
+
+  while (true) {
+    while(Serial1.available()) Serial1.read(); // Clear buffer
+    Serial.print("Connecting to " + SSID + "... ");
+    Serial1.println("AT+CWJAP=\"" + SSID + "\",\"" + PASS + "\"");
+    
+    if (waitFor("GOT IP", 7000)) {
+      Serial.println("OK!");
+      break;
+    }
+    Serial.println("Retrying...");
+  }
+}
+
+void connectTCP() {
+  Serial.println("2. Connecting TCP...");
+  Serial1.println("AT+CIPCLOSE"); delay(100); 
+  
+  while (true) {
+    while(Serial1.available()) Serial1.read();
+    Serial1.println("AT+CIPSTART=\"TCP\",\"" + IP + "\"," + PORT);
+    
+    if (waitFor("CONNECT", 3000) || waitFor("ALREADY", 1000)) {
+      Serial.println("Connected to Server");
+      break;
+    }
+    Serial.println("STM32 not responding. Retrying");
+    delay(1000);
+  }
+}
+
+//Send info
+void sendData(float temp, int bpm) {
+
+  if (bpm < 0) bpm = 0;  
+  String msg = "T:" + String(temp, 1) + ",P:" + String(bpm);
+  Serial1.println("AT+CIPSEND=" + String(msg.length()));
+  
+  if (waitFor(">", 2000)) {
+    Serial1.print(msg); 
+    if (waitFor("SEND OK", 1000)) {
+       Serial.println(">> TX 20s AVG SENT: " + msg);
+    }
+  } else {
+    Serial.println("Connection error. Reconnecting");
+    connectTCP(); 
+  }
+}
+
+float readTemp() {
+  Wire.beginTransmission(0x48);
+  Wire.write(0x00);
+  Wire.endTransmission();
+  Wire.requestFrom(0x48, 2);
+  if (Wire.available() == 2) {
+    int16_t raw = (Wire.read() << 8) | Wire.read();
+    return raw * 0.00390625;
+  }
+  return 0.0;
+}
+
+void resetValues() {
+  validSamples = 0;
+  beatAvg = 0;
+  rateSpot = 0;
+  for(int i=0; i<RATE_SIZE; i++) rates[i] = 0;
+}
+
+void setup() {
+  Serial.begin(9600);
+  Serial1.begin(115200);
+
+  Wire.begin();
+  if (!sensor.begin(Wire, I2C_SPEED_FAST)) {
+    Serial.println("Sensor not found");
+    while (1);
+  }
+  sensor.setup();
+  sensor.setPulseAmplitudeRed(0x24);
+  sensor.setPulseAmplitudeGreen(0);
+
+  connectWiFi();
+  connectTCP();
+  
+  sampleTimer = millis();
+  transmissionTimer = millis();
+}
+
+void loop() {
+  long irValue = sensor.getIR();
+
+  // Cardiac calcs
+  if (checkForBeat(irValue) == true) {
+    long delta = millis() - lastBeat;
+    lastBeat = millis();
+    beatsPerMinute = 60 / (delta / 1000.0);
+
+    if (beatsPerMinute > 40 && beatsPerMinute < 180) {
+      rates[rateSpot++] = (byte)beatsPerMinute;
+      rateSpot %= RATE_SIZE; 
+      
+      beatAvg = 0;
+      for (byte x = 0 ; x < RATE_SIZE ; x++) beatAvg += rates[x];
+      beatAvg /= RATE_SIZE;
+      
+      if (validSamples < RATE_SIZE) validSamples++;
+    }
+  }
+
+  //Collecting data each 1.5s (Still not sending)
+  if (millis() - sampleTimer > 1500) {
+    
+    float currentTemp = readTemp();
+    
+    //Saving Temperature data all the time
+    tempAccumulator += currentTemp;
+    tempReadingsCount++;
+
+    //Saving pulse if it is valid
+    bool isValidPulse = false;
+    int currentBPM = 0;
+
+    if (irValue > 50000 && validSamples >= RATE_SIZE) {
+        //Finger and stable reading
+        currentBPM = beatAvg;
+        bpmAccumulator += currentBPM;
+        bpmReadingsCount++;
+        isValidPulse = true;
+    } else if (irValue < 50000) {
+        //No finger
+        resetValues();
+        currentBPM = 0;
+    } else {
+        //Finger present but calculating
+        currentBPM = 0;
+    }
+
+    
+    //Data each second but without sending still
+    Serial.print("[Sampling 1s] Temp: "); 
+    Serial.print(currentTemp, 1);
+    Serial.print(" | BPM: ");
+    Serial.print(currentBPM);
+    
+    if (isValidPulse) {
+        Serial.print(" (VALID) -> Stored: ");
+        Serial.println(bpmReadingsCount);
+    } else {
+        Serial.print(" (INVALID) -> Stored: ");
+        Serial.println(bpmReadingsCount);
+    }
+
+    sampleTimer = millis();
+  }
+
+  //Sending data to STM32 (Each 20 seconds)
+  if (millis() - transmissionTimer > 20000) {
+    
+    Serial.println("\n 20 SECOND INTERVAL REACHED   ");
+
+    //Calculate Temp average
+    float finalTemp = 0.0;
+    if (tempReadingsCount > 0) {
+        finalTemp = tempAccumulator / tempReadingsCount;
+    }
+
+    //Calculate BPM Average (Only valid values)
+    int finalBPM = 0;
+    if (bpmReadingsCount > 0) {
+        finalBPM = bpmAccumulator / bpmReadingsCount;
+    } else {
+        finalBPM = 0; 
+    }
+
+    Serial.print("Calculating Average... Temp: ");
+    Serial.print(finalTemp, 1);
+    Serial.print(" | BPM: ");
+    Serial.println(finalBPM);
+
+    //Send
+    sendData(finalTemp, finalBPM);
+
+    //Reset accumulators
+    tempAccumulator = 0;
+    tempReadingsCount = 0;
+    bpmAccumulator = 0;
+    bpmReadingsCount = 0;
+
+    transmissionTimer = millis();
+  }
+}
